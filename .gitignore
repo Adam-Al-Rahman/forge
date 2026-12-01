@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.local.env
+
+# Editor temporary files
+*.swp
+*.swo
+*~
