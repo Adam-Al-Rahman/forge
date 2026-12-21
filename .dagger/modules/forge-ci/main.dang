@@ -1,0 +1,99 @@
+"""
+Forge development and CI checks.
+"""
+type ForgeCi {
+  let ws: Workspace!
+
+  # Shared Rust environment and persistent Cargo caches.
+  let rustBase = container
+    .from("rust:1.98.1")
+    .withExec([
+      "rustup",
+      "component",
+      "add",
+      "clippy",
+      "rustfmt",
+    ])
+    .withMountedCache(
+      "/cargo",
+      cacheVolume("forge-cargo-home"),
+    )
+    .withEnvVariable("CARGO_HOME", "/cargo")
+    .withMountedDirectory(
+      "/src",
+      ws.directory("/", exclude: [
+        ".git",
+        ".jj",
+        ".dagger",
+        "target",
+      ]),
+    )
+    .withMountedCache(
+      "/src/target",
+      cacheVolume("forge-cargo-target-1.98.1"),
+    )
+    .withWorkdir("/src")
+
+  """
+  Verify Rust source formatting.
+  """
+  fmt: Void @check {
+    rustBase
+      .withExec(["cargo", "fmt", "--check"])
+      .sync
+    null
+  }
+
+  """
+  Run Clippy across all targets and features.
+  Treat warnings as errors.
+  """
+  clippy: Void @check {
+    rustBase
+      .withExec([
+        "cargo",
+        "clippy",
+        "--locked",
+        "--all-targets",
+        "--all-features",
+        "--",
+        "-D",
+        "warnings",
+      ])
+      .sync
+    null
+  }
+
+  """
+  Run Rust tests across all targets and features.
+  """
+  test: Void @check {
+    rustBase
+      .withExec([
+        "cargo",
+        "test",
+        "--locked",
+        "--all-targets",
+        "--all-features",
+      ])
+      .sync
+    null
+  }
+
+  """
+  Build all Rust targets with release optimizations.
+  """
+  release: Void @check {
+    rustBase
+      .withExec([
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "--all-targets",
+        "--all-features",
+      ])
+      .sync
+    null
+  }
+}

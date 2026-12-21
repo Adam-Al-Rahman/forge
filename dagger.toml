@@ -1,0 +1,12 @@
+[modules.dang-sdk]
+source = "dagger.io/sdk/dang"
+
+[sdks.dang]
+module = "dang-sdk"
+
+[modules.forge-ci]
+source = ".dagger/modules/forge-ci"
+
+[sdks.dang.scopes.".dagger/modules/forge-ci"]
+is-module = true
+name = "forge-ci"
