@@ -4,45 +4,222 @@ Forge development and CI checks.
 type ForgeCi {
   let ws: Workspace!
 
-  # Shared Rust environment and persistent Cargo caches.
-  let rustBase = container
-    .from("rust:1.98.1")
+  # --------------------------------------------------
+  # Source directories
+  # --------------------------------------------------
+
+  # Rust build source: exclude files that should not
+  # invalidate Cargo compilation unnecessarily.
+  let source = ws.directory("/", exclude: [
+    ".git",
+    ".jj",
+    ".dagger",
+    "target",
+  ])
+
+  # Security source: include Dagger configuration too.
+  let scanSource = ws.directory("/", exclude: [
+    ".git",
+    ".jj",
+    "target",
+  ])
+
+  # --------------------------------------------------
+  # Toolchain configuration
+  # --------------------------------------------------
+
+  # Keep the application compiler on stable Rust.
+  let rustVersion = "1.98.1"
+
+  # Pin nightly separately for advanced Rustfmt options.
+  # Update deliberately when changing formatter behavior.
+  let rustFmtVersion = "nightly-2026-12-20"
+
+  # Shared Rust image.
+  let rustImage = container.from(`rust:${rustVersion}`)
+
+  # Shared Cargo cache.
+  let cargoHome = cacheVolume(`forge-cargo-home-${rustVersion}`)
+
+  # --------------------------------------------------
+  # Stable Rust environment
+  # --------------------------------------------------
+
+  let rustToolchain = rustImage
     .withExec([
       "rustup",
       "component",
       "add",
       "clippy",
+    ])
+    .withMountedCache(
+      "/cargo",
+      cargoHome,
+    )
+    .withEnvVariable("CARGO_HOME", "/cargo")
+
+  # Common build environment.
+  let rustBase = rustToolchain
+    .withMountedDirectory("/src", source)
+    .withMountedCache(
+      "/src/target",
+      cacheVolume(`forge-cargo-target-${rustVersion}`),
+    )
+    .withWorkdir("/src")
+
+  # --------------------------------------------------
+  # Nightly Rustfmt environment
+  # --------------------------------------------------
+
+  # Install nightly Rustfmt independently of the
+  # stable compiler and Clippy toolchain.
+  let rustFmtToolchain = rustImage
+    .withExec([
+      "rustup",
+      "toolchain",
+      "install",
+      rustFmtVersion,
+      "--profile",
+      "minimal",
+      "--component",
       "rustfmt",
     ])
     .withMountedCache(
       "/cargo",
-      cacheVolume("forge-cargo-home"),
+      cargoHome,
     )
     .withEnvVariable("CARGO_HOME", "/cargo")
-    .withMountedDirectory(
-      "/src",
-      ws.directory("/", exclude: [
-        ".git",
-        ".jj",
-        ".dagger",
-        "target",
-      ]),
-    )
-    .withMountedCache(
-      "/src/target",
-      cacheVolume("forge-cargo-target-1.98.1"),
-    )
+
+  # Formatting does not need the Cargo target cache.
+  let rustFmtBase = rustFmtToolchain
+    .withDirectory("/src", source)
     .withWorkdir("/src")
 
+  # --------------------------------------------------
+  # Pinned development tools
+  # --------------------------------------------------
+
+  # cargo-nextest is installed outside CARGO_HOME.
+  let nextestBase = rustBase
+    .withExec([
+      "cargo",
+      "install",
+      "--locked",
+      "--root",
+      "/opt/forge-tools",
+      "--version",
+      "0.9.154",
+      "cargo-nextest",
+    ])
+    .withEnvVariable(
+      "PATH",
+      "/opt/forge-tools/bin:$PATH",
+      expand: true,
+    )
+
+  # cargo-audit is installed outside CARGO_HOME.
+  let auditBase = rustBase
+    .withExec([
+      "cargo",
+      "install",
+      "--locked",
+      "--root",
+      "/opt/forge-tools",
+      "--version",
+      "0.23.0",
+      "cargo-audit",
+    ])
+    .withEnvVariable(
+      "PATH",
+      "/opt/forge-tools/bin:$PATH",
+      expand: true,
+    )
+
+  # --------------------------------------------------
+  # BUILD
+  # --------------------------------------------------
+
   """
-  Verify Rust source formatting.
+  Build the project in development mode.
   """
-  fmt: Void @check {
+  build: Void {
     rustBase
-      .withExec(["cargo", "fmt", "--check"])
+      .withExec([
+        "cargo",
+        "build",
+        "--locked",
+      ])
       .sync
+
     null
   }
+
+  # --------------------------------------------------
+  # TEST
+  # --------------------------------------------------
+
+  """
+  Run unit and integration tests across all targets
+  and features using Cargo's standard test runner.
+  """
+  test: Void @check {
+    rustBase
+      .withExec([
+        "cargo",
+        "test",
+        "--locked",
+        "--all-targets",
+        "--all-features",
+      ])
+      .sync
+
+    null
+  }
+
+  """
+  Run tests using cargo-nextest across all targets
+  and features.
+  """
+  nextest: Void {
+    nextestBase
+      .withExec([
+        "cargo",
+        "nextest",
+        "run",
+        "--locked",
+        "--all-targets",
+        "--all-features",
+      ])
+      .sync
+
+    null
+  }
+
+  # --------------------------------------------------
+  # CHECK
+  # --------------------------------------------------
+
+  """
+  Perform compile-time and type checks across all targets.
+  """
+  check: Void {
+    rustBase
+      .withExec([
+        "cargo",
+        "check",
+        "--all-targets",
+        "--locked",
+        "--color",
+        "always",
+      ])
+      .sync
+
+    null
+  }
+
+  # --------------------------------------------------
+  # CLIPPY
+  # --------------------------------------------------
 
   """
   Run Clippy across all targets and features.
@@ -61,24 +238,131 @@ type ForgeCi {
         "warnings",
       ])
       .sync
+
+    null
+  }
+
+  # --------------------------------------------------
+  # FORMAT
+  # --------------------------------------------------
+
+  """
+  Verify Rust formatting using the pinned nightly Rustfmt.
+  """
+  fmt: Void @check {
+    rustFmtBase
+      .withExec([
+        "cargo",
+        `+${rustFmtVersion}`,
+        "fmt",
+        "--all",
+        "--",
+        "--check",
+      ])
+      .sync
+
     null
   }
 
   """
-  Run Rust tests across all targets and features.
+  Generate a reviewable formatting changeset using
+  the same pinned nightly Rustfmt.
   """
-  test: Void @check {
+  format: Changeset! @generate {
+    rustFmtBase
+      .withExec([
+        "cargo",
+        `+${rustFmtVersion}`,
+        "fmt",
+        "--all",
+      ])
+      .directory("/src")
+      .changes(source)
+  }
+
+  # --------------------------------------------------
+  # RUN
+  # --------------------------------------------------
+
+  """
+  Run Forge with supplied CLI arguments.
+  """
+  run(args: [String!]! = []): String! {
+    rustBase
+      .withExec(
+        [
+          "cargo",
+          "run",
+          "--locked",
+          "--color",
+          "always",
+          "--",
+        ] + args,
+      )
+      .stdout
+  }
+
+  # --------------------------------------------------
+  # DEBUG
+  # --------------------------------------------------
+
+  """
+  Build and export a development binary for host debugging.
+  Use rust-lldb or rr on the exported binary.
+  """
+  debugBinary(bin: String! = "forge"): File! {
     rustBase
       .withExec([
         "cargo",
-        "test",
+        "build",
         "--locked",
-        "--all-targets",
-        "--all-features",
+        "--bin",
+        bin,
+      ])
+      .file(`/src/target/debug/${bin}`)
+  }
+
+  # --------------------------------------------------
+  # SECURITY
+  # --------------------------------------------------
+
+  """
+  Audit dependencies and scan project files for secrets.
+
+  refreshKey changes the Cargo Audit execution cache key.
+  Supply a unique value to refresh the advisory database.
+  """
+  security(refreshKey: String!): Void {
+    # Dependency vulnerability audit.
+    auditBase
+      .withEnvVariable(
+        "FORGE_AUDIT_REFRESH",
+        refreshKey,
+      )
+      .withExec([
+        "cargo",
+        "audit",
       ])
       .sync
+
+    # Filesystem secret detection.
+    container
+      .from("ghcr.io/betterleaks/betterleaks:v2.0.3")
+      .withDirectory("/src", scanSource)
+      .withWorkdir("/src")
+      .withExec([
+        "betterleaks",
+        "fs",
+        "/src",
+      ])
+      .sync
+
     null
   }
+
+  # --------------------------------------------------
+  # RELEASE
+  # --------------------------------------------------
 
   """
   Build all Rust targets with release optimizations.
@@ -94,6 +378,23 @@ type ForgeCi {
         "--all-features",
       ])
       .sync
+
     null
+  }
+
+  """
+  Build and export a specific production binary.
+  """
+  releaseBinary(bin: String! = "forge"): File! {
+    rustBase
+      .withExec([
+        "cargo",
+        "build",
+        "--locked",
+        "--release",
+        "--bin",
+        bin,
+      ])
+      .file(`/src/target/release/${bin}`)
   }
 }
