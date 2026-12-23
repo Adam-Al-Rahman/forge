@@ -34,3 +34,23 @@ The pipeline verifies:
 - Clippy linting across all targets and features.
 - Rust tests across all targets and features.
 - Optimized release builds.
+
+## Formal verification
+
+Forge evaluates formal verification with Verus in an isolated Ubuntu 24.04
+container.
+
+- Verus release: `0.2026.12.20.7c69201`
+- Verus Rust toolchain: `1.100.1`
+- The application Rust toolchain remains `1.98.1`.
+- The downloaded Verus release is SHA-256 verified.
+
+Run the Verus verification check:
+
+```bash
+dagger check dag://forge-ci/verus
+```
+
+
+See [the Verus evaluation](docs/verus-evaluation.md) for
+formal verification guarantees, limitations and adoption policy.
