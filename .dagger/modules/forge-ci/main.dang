@@ -35,6 +35,12 @@ type ForgeCi {
   # Update deliberately when changing formatter behavior.
   let rustFmtVersion = "nightly-2026-12-20"
 
+  # Keep formal verification independent of Forge's Rust toolchain.
+  let verusVersion = "0.2026.12.20.7c69201"
+  let verusRustVersion = "1.100.1"
+  let verusRustupVersion = "1.29.4"
+  let verusSha256 = "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
+
   # Shared Rust image.
   let rustImage = container.from(`rust:${rustVersion}`)
 
@@ -95,6 +101,94 @@ type ForgeCi {
     .withDirectory("/src", source)
     .withWorkdir("/src")
 
+
+  # --------------------------------------------------
+  # Verus formal verification environment
+  # --------------------------------------------------
+
+  # Verus has a separate Rust toolchain and must not change
+  # Forge's application compiler or Cargo dependencies.
+  let verusBase = container.from("ubuntu:24.04")
+    .withMountedCache(
+      "/opt/verus/rustup",
+      cacheVolume(`forge-verus-rustup-${verusVersion}-${verusRustVersion}`),
+    )
+    .withMountedCache(
+      "/opt/verus/cargo",
+      cacheVolume(`forge-verus-cargo-${verusRustVersion}-${verusRustupVersion}`),
+    )
+    .withEnvVariable("RUSTUP_HOME", "/opt/verus/rustup")
+    .withEnvVariable("CARGO_HOME", "/opt/verus/cargo")
+    .withEnvVariable(
+      "PATH",
+      "/opt/verus/cargo/bin:/opt/verus:$PATH",
+      expand: true,
+    )
+    .withExec([
+      "sh",
+      "-euc",
+      ```sh
+       set -eu
+
+       export DEBIAN_FRONTEND=noninteractive
+       export RUSTUP_HOME=/opt/verus/rustup
+       export CARGO_HOME=/opt/verus/cargo
+       export PATH="$CARGO_HOME/bin:/opt/verus:$PATH"
+
+       apt-get update
+       apt-get install -y --no-install-recommends ca-certificates curl unzip
+       rm -rf /var/lib/apt/lists/*
+
+       # Remove any stale proxy from the previous APT-based attempt.
+       mkdir -p "$CARGO_HOME/bin"
+       rm -f "$CARGO_HOME/bin/rustup"
+
+       # Install the pinned official Rustup binary.
+       rustup_url="https://static.rust-lang.org/rustup/archive/${verusRustupVersion}/x86_64-unknown-linux-gnu/rustup-init"
+       curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$rustup_url" -o /tmp/rustup-init
+       curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$rustup_url.sha256" -o /tmp/rustup-init.sha256
+
+       expected_sha="$(awk 'NR == 1 { print $1 }' /tmp/rustup-init.sha256)"
+       printf '%s  %s\n' "$expected_sha" /tmp/rustup-init | sha256sum --check
+
+       chmod +x /tmp/rustup-init
+       /tmp/rustup-init -y \
+         --no-modify-path \
+         --profile minimal \
+         --default-toolchain none \
+         --default-host x86_64-unknown-linux-gnu
+
+       rm -f /tmp/rustup-init /tmp/rustup-init.sha256
+
+       echo "--- Rustup installation ---"
+       command -v rustup
+       rustup --version
+
+       echo "--- Verus-compatible Rust toolchain ---"
+       rustup toolchain install ${verusRustVersion} \
+         --profile minimal \
+         --component rustfmt \
+         --component rustc-dev \
+         --component llvm-tools
+
+       mkdir -p /opt/verus
+       curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+         "https://github.com/verus-lang/verus/releases/download/release/${verusVersion}/verus-${verusVersion}-x86-linux.zip" \
+         -o /tmp/verus.zip
+
+       echo "${verusSha256}  /tmp/verus.zip" | sha256sum --check
+
+       unzip -q /tmp/verus.zip -d /tmp
+       cp -a /tmp/verus-x86-linux/. /opt/verus/
+       rm -rf /tmp/verus-x86-linux /tmp/verus.zip
+
+       echo "--- Verus version ---"
+       verus --version
+      ```,
+    ])
+    .withDirectory("/src", source)
+    .withWorkdir("/src")
+
   # --------------------------------------------------
   # Pinned development tools
   # --------------------------------------------------
@@ -136,6 +230,105 @@ type ForgeCi {
     )
 
   # --------------------------------------------------
+  # --------------------------------------------------
+  # VERUS
+  # --------------------------------------------------
+
+  """
+  Verify a valid proof and confirm that an invalid assertion
+  is rejected for the expected verification failure.
+  """
+  verus: Void @check {
+    # Verify the Verus environment.
+    verusBase
+      .withExec([
+        "verus",
+        "--no-cheating",
+        "verification/smoke.rs",
+      ])
+      .sync
+
+    # Verify the real tool authorization policy.
+    verusBase
+      .withExec([
+        "verus",
+        "--no-cheating",
+        "verification/tool_policy.rs",
+      ])
+      .sync
+
+    # Mutate a temporary copy of the actual policy.
+    # Verus must reject the unauthorized Reader write permission.
+    verusBase
+      .withExec([
+        "sh",
+        "-euc",
+        ```sh
+         set -eu
+
+         tmpdir="$(mktemp -d)"
+         broken="$tmpdir/forge_tool_policy_broken.rs"
+         log="$tmpdir/verus.log"
+         trap 'rm -rf "$tmpdir"' EXIT
+
+         awk '
+         /pub fn authorize\(/ { in_authorize = 1 }
+         in_authorize && /            _ => false,/ && !mutated {
+           print "            (Role::Reader, Tool::WriteFile) => true,"
+           mutated = 1
+         }
+         { print }
+         in_authorize && /^}/ { in_authorize = 0 }
+         END { if (!mutated) exit 42 }
+         ' verification/tool_policy.rs > "$broken"
+
+         status=0
+         verus --no-cheating "$broken" > "$log" 2>&1 || status=$?
+         cat "$log"
+
+         if [ "$status" -eq 0 ]; then
+           echo "ERROR: Verus accepted the unauthorized write permission." >&2
+           exit 1
+         fi
+
+         grep -F "postcondition not satisfied" "$log" >/dev/null
+
+         echo "PASS: Verus rejected the mutated authorization policy."
+        ```,
+      ])
+      .sync
+
+    # Confirm that a standalone false assertion is rejected.
+    verusBase
+      .withExec([
+        "sh",
+        "-euc",
+        ```sh
+         set -eu
+
+         log="$(mktemp)"
+         trap 'rm -f "$log"' EXIT
+
+         status=0
+         verus --no-cheating verification/expected_failure.rs > "$log" 2>&1 || status=$?
+         cat "$log"
+
+         if [ "$status" -eq 0 ]; then
+           echo "ERROR: Verus accepted an invalid assertion." >&2
+           exit 1
+         fi
+
+         grep -F "assertion failed" "$log" >/dev/null
+         grep -F "verification results:: 0 verified, 1 errors" "$log" >/dev/null
+
+         echo "PASS: Verus rejected the invalid assertion."
+        ```,
+      ])
+      .sync
+
+    null
+  }
+
   # BUILD
   # --------------------------------------------------
 
